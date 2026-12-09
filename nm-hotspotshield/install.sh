@@ -126,9 +126,11 @@ install -m 0644 "$SRC/nm-hotspotshield-service.name" /usr/lib/NetworkManager/VPN
 install -m 0644 "$SRC/nm-hotspotshield-service.conf" /usr/share/dbus-1/system.d/nm-hotspotshield-service.conf
 install -m 0755 "$SRC/hss-nm.py" /usr/bin/hss-nm
 
-# Automatic multi-uplink merging (net-merge), driven by link events.
-if command -v net-merge >/dev/null; then
+# net-merge multi-uplink merging is opt-in: set HSS_NET_MERGE=1 to enable.
+# It adds one tunnel profile per uplink plus a dispatcher hook and timer.
+if [ "${HSS_NET_MERGE:-0}" = 1 ] && command -v net-merge >/dev/null; then
     install -m 0755 "$SRC/hss-merge-watch" "$LIBEXEC/hss-merge-watch"
+    install -m 0755 "$SRC/nm-hotspotshield-tunnels" "$LIBEXEC/nm-hotspotshield-tunnels"
     install -m 0755 "$SRC/hss-merge-run" "$LIBEXEC/hss-merge-run"
     install -m 0755 /usr/bin/net-merge "$LIBEXEC/net-merge"
     install -m 0755 "$SRC/90-nm-hotspotshield-merge" /etc/NetworkManager/dispatcher.d/90-nm-hotspotshield-merge

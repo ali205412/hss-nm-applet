@@ -2,7 +2,7 @@
 name=hotspotshield
 service=org.freedesktop.NetworkManager.hotspotshield
 program=/usr/libexec/nm-hotspotshield-service
-supports-multiple-connections=false
+supports-multiple-connections=true
 supports-safe-private-file-access=true
 
 [GNOME]

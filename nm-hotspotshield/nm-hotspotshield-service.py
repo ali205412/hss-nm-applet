@@ -52,9 +52,12 @@ import hss_api  # noqa: E402
 SERVICE = "org.freedesktop.NetworkManager.hotspotshield"
 RUNTIME_DIR = "/run/nm-hotspotshield"
 STATUS_FILE = "/run/nm-hotspotshield/status.json"
-FWMARK = 0x4853  # 'HS'
-RT_TABLE = 0x4853
-RT_TABLE_MAIN = RT_TABLE + 1
+# Mark/table base. Each connection takes a distinct slot (_slot) so several
+# tunnels can run side by side without clobbering each other's routes; the
+# base is offset by the interface number (hss0 -> slot 0, hss1 -> slot 1).
+FWMARK_BASE = 0x4853  # "HS"
+BASE_PROFILE = "HotspotShield"
+RT_TABLE_BASE = 0x4853
 TAILSCALE_FWMARK = "0x80000/0xff0000"
 TUN2PROXY = os.environ.get("HSS_TUN2PROXY", "/usr/libexec/nm-hotspotshield/tun2proxy-bin")
 STUNNEL = os.environ.get("HSS_STUNNEL", "/usr/libexec/nm-hotspotshield/stunnel")
@@ -88,6 +91,40 @@ def _default_route():
     dev = toks[toks.index("dev") + 1]
     src = toks[toks.index("src") + 1] if "src" in toks else None
     return gw, dev, src
+
+
+
+def _other_tunnel_ifaces(mine):
+    """Other active HSS tunnels (hss<N>) besides `mine`."""
+    out = _run(["ip", "-4", "-o", "addr", "show"]).stdout
+    found = []
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        name = parts[1].rstrip(":")
+        if name != mine and re.fullmatch(r"hss\d+", name):
+            found.append(name)
+    return found
+
+
+def nm_device_for(connection):
+    """Physical device this VPN connection was activated against, if any.
+
+    For a VPN profile connection.interface-name names the *tunnel* interface,
+    so ask NetworkManager which device the active connection is bound to.
+    """
+    try:
+        cid = connection.get_setting_connection().get_id()
+    except Exception:
+        return None
+    out = _run(["nmcli", "-t", "-f", "NAME,DEVICE,TYPE", "connection",
+                "show", "--active"]).stdout
+    for line in out.splitlines():
+        parts = line.split(":")
+        if len(parts) >= 3 and parts[0] == cid and not parts[1].startswith("hss"):
+            return parts[1] or None
+    return None
 
 
 class Engine:
@@ -125,7 +162,7 @@ class WireguardEngine(Engine):
         with open(conf, "w") as f:
             f.write("[Interface]\n")
             f.write(f"PrivateKey = {priv}\n")
-            f.write(f"FwMark = {FWMARK}\n")
+            f.write(f"FwMark = {self.plugin.fwmark}\n")
             f.write("[Peer]\n")
             f.write(f"PublicKey = {s['server_public_key']}\n")
             f.write(f"Endpoint = {s['connect_ip']}:{s['connect_port']}\n")
@@ -417,9 +454,11 @@ class HssPlugin(NM.VpnServicePlugin):
         super().__init__(**kwargs)
         self.client = hss_api.HssClient(log=lambda *a: log(" ".join(str(x) for x in a)))
         self.iface = "hss0"
+        self._set_slot(0)
         self.engine = None
         self.worker = None
         self.bridge = ""
+        self.underlay_dev = ""
         self.relay = ""
         self.relay_prefix = ""
         self.obfuscator = ""
@@ -432,6 +471,15 @@ class HssPlugin(NM.VpnServicePlugin):
         except OSError:
             pass
         self.connect("quit", lambda *_: _mainloop.quit())
+
+    def _set_slot(self, slot):
+        """Per-connection mark and routing tables, derived from the interface."""
+        self.slot = slot
+        self.fwmark = FWMARK_BASE + slot
+        self.rt_table = RT_TABLE_BASE + slot * 4
+        self.rt_table_rule = self.rt_table + 1
+        self.rt_table_main = self.rt_table + 2
+        self.rule_prio = 5180 + slot * 4
 
     # ---------------- vfuncs ----------------
 
@@ -457,7 +505,7 @@ class HssPlugin(NM.VpnServicePlugin):
         if not s_vpn:
             raise GLib.Error.new_literal(
                 NM.VpnPluginError.quark(), "connection has no VPN setting",
-                NM.VpnPluginError.INVALID_CONNECTION)
+                NM.VpnPluginError.INVALIDCONNECTION)
         email = s_vpn.get_user_name() or s_vpn.get_data_item("username") or ""
         password = s_vpn.get_secret("password") or ""
         location = s_vpn.get_data_item("location") or "optimal"
@@ -472,14 +520,25 @@ class HssPlugin(NM.VpnServicePlugin):
         self.obfuscator = (s_vpn.get_data_item("obfuscator") or "").strip()
         self.obfuscator_key = (s_vpn.get_secret("obfuscator-key") or "").strip()
         self.obfuscator_control = (s_vpn.get_secret("obfuscator-control") or "").strip()
-        if s_con and s_con.get_interface_name():
-            self.iface = s_con.get_interface_name()
+        slot_txt = (s_vpn.get_data_item("slot") or "").strip()
+        self._set_slot(int(slot_txt) if slot_txt.isdigit() else 0)
+        self.iface = f"hss{self.slot}"
         if not email or not password:
             raise GLib.Error.new_literal(
                 NM.VpnPluginError.quark(),
                 "Hotspot Shield email/password not set in the connection",
-                NM.VpnPluginError.INVALID_CONNECTION)
+                NM.VpnPluginError.INVALIDCONNECTION)
+        # Each tunnel leaves by its own link. The uplink is encoded in the
+        # profile name (HotspotShield-<uplink>); NetworkManager reports an
+        # arbitrary device for VPN profiles so it cannot be asked directly.
+        cid_now = s_con.get_id() if s_con else ""
+        self.underlay_dev = ""
+        if "-" in cid_now:
+            candidate = cid_now.split("-", 1)[1]
+            if _run(["ip", "link", "show", candidate]).returncode == 0:
+                self.underlay_dev = candidate
         log(f"connect: location={location} engine={engine_name} "
+            f"underlay={self.underlay_dev or '-'} "
             f"relay={'obfs' if self.obfuscator else ('wstunnel' if self.relay else '-')} "
             f"bridge={self.bridge or '-'} iface={self.iface}")
 
@@ -633,14 +692,21 @@ class HssPlugin(NM.VpnServicePlugin):
         route to the proxy node (proxy), then steer everything else into the
         tunnel with split-default routes."""
         gw, dev, src = _default_route()
+        if self.underlay_dev:
+            # underlay must leave by the bound uplink, not by whatever the
+            # main table happens to prefer for that destination
+            u = _run(["ip", "-4", "route", "show", "default", "dev", self.underlay_dev]).stdout.split()
+            if u:
+                dev = self.underlay_dev
+                gw = u[2] if len(u) > 1 and u[1] == "via" else None
         if info["engine"] == "wireguard":
-            _run(["ip", "route", "flush", "table", str(RT_TABLE)])
+            _run(["ip", "route", "flush", "table", str(self.rt_table)])
             if gw and dev:
-                _run(["ip", "route", "add", "default", "via", gw, "dev", dev, "table", str(RT_TABLE)])
+                _run(["ip", "route", "add", "default", "via", gw, "dev", dev, "table", str(self.rt_table)])
             elif dev:
-                _run(["ip", "route", "add", "default", "dev", dev, "table", str(RT_TABLE)])
-            _run(["ip", "rule", "add", "priority", "5180", "fwmark", hex(FWMARK), "table", str(RT_TABLE)], check=False)
-            _run(["ip", "-6", "rule", "add", "priority", "5180", "fwmark", hex(FWMARK), "table", str(RT_TABLE)], check=False)
+                _run(["ip", "route", "add", "default", "dev", dev, "table", str(self.rt_table)])
+            _run(["ip", "rule", "add", "priority", str(self.rule_prio), "fwmark", hex(self.fwmark), "table", str(self.rt_table)], check=False)
+            _run(["ip", "-6", "rule", "add", "priority", str(self.rule_prio), "fwmark", hex(self.fwmark), "table", str(self.rt_table)], check=False)
         elif info.get("endpoint_ip4") and gw and dev:
             self._routes_snapshot = getattr(self, "_routes_snapshot", []) + [("hostroute", info["endpoint_ip4"])]
             _run(["ip", "route", "replace", info["endpoint_ip4"], "via", gw, "dev", dev])
@@ -669,11 +735,27 @@ class HssPlugin(NM.VpnServicePlugin):
         _run(["ip", "addr", "replace", f"{info['ip4_addr']}/{info['ip4_prefix']}", "dev", self.iface])
         if info.get("ip6_addr"):
             _run(["ip", "-6", "addr", "replace", f"{info['ip6_addr']}/{info['ip6_prefix']}", "dev", self.iface])
+        # Split-default routes go into this connection's own table and are
+        # selected by source address. Several tunnels can then coexist: with
+        # routes in the main table the last one installed would claim every
+        # packet and the others would dead-end.
+        # Only tunnel when no other tunnel is up: with several, main-table
+        # split routes would let the last one claim everything, so those are
+        # reached by the source rule instead.
+        others = [i for i in _other_tunnel_ifaces(self.iface)]
         for prefix in ("0.0.0.0/1", "128.0.0.0/1"):
-            _run(["ip", "route", "replace", prefix, "dev", self.iface])
+            _run(["ip", "route", "replace", prefix, "dev", self.iface, "table", str(self.rt_table_rule)])
+            if not others:
+                _run(["ip", "route", "replace", prefix, "dev", self.iface])
+        _run(["ip", "rule", "add", "priority", str(self.rule_prio + 2),
+              "from", info["ip4_addr"], "lookup", str(self.rt_table_rule)], check=False)
         if info.get("ip6_addr"):
             for prefix in ("::/1", "8000::/1"):
-                _run(["ip", "-6", "route", "replace", prefix, "dev", self.iface])
+                _run(["ip", "-6", "route", "replace", prefix, "dev", self.iface, "table", str(self.rt_table_rule)])
+                if not others:
+                    _run(["ip", "-6", "route", "replace", prefix, "dev", self.iface])
+            _run(["ip", "-6", "rule", "add", "priority", str(self.rule_prio + 2),
+                  "from", info["ip6_addr"], "lookup", str(self.rt_table_rule)], check=False)
         if self.bridge.startswith("tailscale:"):
             # Tailscale's exit-node default lives in its own table (52),
             # consulted before main, so our main-table tunnel routes would
@@ -681,32 +763,41 @@ class HssPlugin(NM.VpnServicePlugin):
             # HSS table; Tailscale's marked underlay traffic (fwmark
             # 0x80000/0xff0000) and our WG sockets (rule 5180) are exempt.
             for fam in ([], ["-6"]):
-                _run(["ip"] + fam + ["route", "flush", "table", str(RT_TABLE_MAIN)])
-                self._copy_main_routes(fam, RT_TABLE_MAIN)
-            _run(["ip", "route", "replace", "100.64.0.0/10", "dev", "tailscale0", "table", str(RT_TABLE_MAIN)])
-            _run(["ip", "-6", "route", "replace", "fd7a:115c:a1e0::/48", "dev", "tailscale0", "table", str(RT_TABLE_MAIN)])
-            _run(["ip", "route", "replace", "default", "dev", self.iface, "table", str(RT_TABLE_MAIN)])
-            _run(["ip", "rule", "add", "priority", "5190", "not", "fwmark", TAILSCALE_FWMARK,
-                  "lookup", str(RT_TABLE_MAIN)], check=False)
+                _run(["ip"] + fam + ["route", "flush", "table", str(self.rt_table_main)])
+                self._copy_main_routes(fam, self.rt_table_main)
+            _run(["ip", "route", "replace", "100.64.0.0/10", "dev", "tailscale0", "table", str(self.rt_table_main)])
+            _run(["ip", "-6", "route", "replace", "fd7a:115c:a1e0::/48", "dev", "tailscale0", "table", str(self.rt_table_main)])
+            _run(["ip", "route", "replace", "default", "dev", self.iface, "table", str(self.rt_table_main)])
+            _run(["ip", "rule", "add", "priority", str(self.rule_prio + 1), "not", "fwmark", TAILSCALE_FWMARK,
+                  "lookup", str(self.rt_table_main)], check=False)
             if info.get("ip6_addr"):
-                _run(["ip", "-6", "route", "replace", "default", "dev", self.iface, "table", str(RT_TABLE_MAIN)])
-                _run(["ip", "-6", "rule", "add", "priority", "5190", "not", "fwmark", TAILSCALE_FWMARK,
-                      "lookup", str(RT_TABLE_MAIN)], check=False)
+                _run(["ip", "-6", "route", "replace", "default", "dev", self.iface, "table", str(self.rt_table_main)])
+                _run(["ip", "-6", "rule", "add", "priority", str(self.rule_prio + 1), "not", "fwmark", TAILSCALE_FWMARK,
+                      "lookup", str(self.rt_table_main)], check=False)
 
     def _remove_routes(self):
         _run(["nft", "delete", "table", "inet", "nm-hotspotshield"])
         for prefix in ("0.0.0.0/1", "128.0.0.0/1"):
             _run(["ip", "route", "del", prefix, "dev", self.iface])
+            _run(["ip", "route", "flush", "table", str(self.rt_table_rule)])
         for prefix in ("::/1", "8000::/1"):
             _run(["ip", "-6", "route", "del", prefix, "dev", self.iface])
-        _run(["ip", "rule", "del", "priority", "5190"])
-        _run(["ip", "-6", "rule", "del", "priority", "5190"])
-        _run(["ip", "route", "flush", "table", str(RT_TABLE_MAIN)])
-        _run(["ip", "-6", "route", "flush", "table", str(RT_TABLE_MAIN)])
-        _run(["ip", "rule", "del", "priority", "5180"])
-        _run(["ip", "-6", "rule", "del", "priority", "5180"])
-        _run(["ip", "route", "flush", "table", str(RT_TABLE)])
-        _run(["ip", "-6", "route", "flush", "table", str(RT_TABLE)])
+            _run(["ip", "-6", "route", "flush", "table", str(self.rt_table_rule)])
+        # a remaining tunnel must become the default one again
+        remaining = _other_tunnel_ifaces(self.iface)
+        if len(remaining) == 1:
+            for prefix in ("0.0.0.0/1", "128.0.0.0/1"):
+                _run(["ip", "route", "replace", prefix, "dev", remaining[0]])
+        _run(["ip", "rule", "del", "priority", str(self.rule_prio + 2)])
+        _run(["ip", "-6", "rule", "del", "priority", str(self.rule_prio + 2)])
+        _run(["ip", "rule", "del", "priority", str(self.rule_prio + 1)])
+        _run(["ip", "-6", "rule", "del", "priority", str(self.rule_prio + 1)])
+        _run(["ip", "route", "flush", "table", str(self.rt_table_main)])
+        _run(["ip", "-6", "route", "flush", "table", str(self.rt_table_main)])
+        _run(["ip", "rule", "del", "priority", str(self.rule_prio)])
+        _run(["ip", "-6", "rule", "del", "priority", str(self.rule_prio)])
+        _run(["ip", "route", "flush", "table", str(self.rt_table)])
+        _run(["ip", "-6", "route", "flush", "table", str(self.rt_table)])
         for kind, value in getattr(self, "_routes_snapshot", []):
             if kind == "hostroute":
                 _run(["ip", "route", "del", value])
@@ -770,7 +861,7 @@ class HssPlugin(NM.VpnServicePlugin):
     # ---------------- teardown ----------------
 
     def _teardown(self):
-        if self.engine is not None:
+        if getattr(self, "engine", None) is not None:
             try:
                 self.engine.cleanup()
             except Exception as e:
@@ -792,11 +883,19 @@ class HssPlugin(NM.VpnServicePlugin):
 
 def main():
     global _mainloop
-    plugin = HssPlugin(service_name=SERVICE)
+    # With supports-multiple-connections NetworkManager starts one process per
+    # connection and passes its unique bus name; every process must claim that
+    # name instead of the shared one or they collide.
+    service = SERVICE
+    if "--bus-name" in sys.argv:
+        idx = sys.argv.index("--bus-name")
+        if len(sys.argv) > idx + 1:
+            service = sys.argv[idx + 1]
+    plugin = HssPlugin(service_name=service)
     try:
         plugin.init(None)
     except Exception as e:
-        log(f"cannot claim D-Bus name {SERVICE}: {e}")
+        log(f"cannot claim D-Bus name {service}: {e}")
         return 1
     log("service started")
     signal.signal(signal.SIGTERM, lambda *_: _mainloop.quit())

@@ -76,6 +76,8 @@ Profile options live in `vpn.data`:
 
 ## Optional: use every uplink at once (net-merge)
 
+**Off by default.** Enable with `HSS_NET_MERGE=1 sudo -E bash nm-hotspotshield/install.sh`.
+
 With [net-merge](https://github.com/net-merge/net-merge) installed, the plugin
 keeps a merge running exactly while **two or more physical uplinks** are up,
 and an HSS connection is active. It starts on link events (NetworkManager

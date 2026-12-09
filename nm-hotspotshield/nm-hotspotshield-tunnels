@@ -1,0 +1,112 @@
+#!/usr/bin/python3 -I
+"""Keep one HSS tunnel per physical uplink.
+
+Each uplink gets its own tunnel on hss<N>, so traffic exits through Hotspot
+Shield on every link and net-merge can balance across the tunnels. Tunnels
+are named <PROFILE_BASE> (single uplink) or <PROFILE_BASE>-<iface>.
+"""
+
+import re
+import subprocess
+import sys
+
+PROFILE_BASE = "HotspotShield"
+MAX_TUNNELS = 4
+PREFIX = "wl"  # uplink name prefixes
+ALSO = "enp"
+
+
+def nmcli(*args, timeout=20):
+    return subprocess.run(["nmcli", *args], capture_output=True, text=True, timeout=timeout)
+
+
+def uplinks():
+    out = subprocess.run(["ip", "-4", "-o", "addr", "show"], capture_output=True,
+                         text=True, timeout=10).stdout
+    found = []
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) < 4:
+            continue
+        name, addr = parts[1].rstrip(":"), parts[3]
+        if not (name.startswith(PREFIX) or name.startswith(ALSO)):
+            continue
+        if addr.startswith("169.254."):
+            continue
+        found.append(name)
+    return found
+
+
+def tunnel_profiles():
+    """Existing profile names in slot order."""
+    out = nmcli("-t", "-f", "NAME", "connection", "show").stdout
+    names = [n for n in out.splitlines()
+             if n == PROFILE_BASE or re.fullmatch(re.escape(PROFILE_BASE) + r"-.+", n)]
+    return names
+
+
+def active_profiles():
+    out = nmcli("-t", "-f", "NAME,DEVICE", "connection", "show", "--active").stdout
+    return {line.split(":")[0] for line in out.splitlines()
+            if re.fullmatch(r"hss\d+", line.split(":")[-1])}
+
+
+def active_tunnels():
+    out = nmcli("-t", "-f", "NAME,DEVICE", "connection", "show", "--active").stdout
+    return {line.split(":")[-1] for line in out.splitlines()
+            if re.fullmatch(r"hss\d+", line.split(":")[-1])}
+
+
+def clone(source, name, iface, uplink, slot):
+    if nmcli("con", "clone", source, name).returncode != 0:
+        return False
+    # a clone inherits the source's interface name, so the tunnel slot has to
+    # be forced explicitly or every clone lands on the same hssN
+    # the HSS interface comes from the profile name (HotspotShield = hss0,
+    # HotspotShield-<uplink> = the next slot), so clones keep a clean ifname
+    if nmcli("con", "mod", name, "connection.interface-name", iface).returncode != 0:
+        nmcli("con", "del", name)
+        if nmcli("con", "clone", source, name).returncode != 0:
+            return False
+        nmcli("con", "mod", name, "connection.interface-name", iface)
+    # secrets are not copied by clone
+    src = nmcli("-s", "-g", "vpn.secrets", "con", "show", source).stdout.strip().splitlines()
+    user = nmcli("-g", "vpn.user-name", "con", "show", source).stdout.strip()
+    if src:
+        nmcli("con", "mod", name, "vpn.secrets", src[0])
+    if user:
+        nmcli("con", "mod", name, "vpn.user-name", user)
+    data = nmcli("-g", "vpn.data", "con", "show", name).stdout.strip()
+    data = ", ".join(p for p in data.split(",") if not p.strip().startswith("slot="))
+    nmcli("con", "mod", name, "vpn.data", (data + f", slot={slot}").lstrip(", "))
+    return True
+
+
+def main():
+    links = sorted(uplinks())
+    if not links:
+        return
+    profiles = tunnel_profiles()
+    if not profiles:
+        return
+    base = PROFILE_BASE if PROFILE_BASE in profiles else profiles[0]
+
+    # one tunnel per uplink: profile is bound to the uplink device, the HSS
+    # iface inside it comes from the slot number
+    for slot, uplink in enumerate(links[:MAX_TUNNELS]):
+        name = base if slot == 0 else f"{base}-{uplink}"
+        if name not in profiles:
+            if not clone(base, name, f"hss{slot}", uplink, slot):
+                continue
+        if name not in active_profiles():
+            nmcli("con", "up", name, timeout=120)
+    # retire tunnels whose uplink is gone or whose slot is beyond the links
+    keep = {base if i == 0 else f"{base}-{u}" for i, u in enumerate(links[:MAX_TUNNELS])}
+    for name in profiles:
+        if name not in keep:
+            nmcli("con", "down", name, timeout=60)
+            nmcli("con", "delete", name)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,7 +1,30 @@
 #!/bin/sh
 # ExecStart for hss-merge.service. The uplink list is prepared by
-# hss-merge-watch, which also creates the log with permissive mode so this
-# unit can write it whichever SELinux domain it ends up in.
+# hss-merge-watch.
+#
+# Weights are fixed rather than measured. The tunnel is a long-RTT path that
+# every tunnel-bound flow shares, so a measured estimate keeps drifting low
+# and starves it; fixed weights hold each link at a share of its real
+# capacity. Dead links still get no flows (health filtering is independent).
 set -eu
 : "${MERGE_IFACES:?MERGE_IFACES not set - start via hss-merge-watch}"
-exec /usr/libexec/nm-hotspotshield/net-merge run -include "$MERGE_IFACES"
+
+WEIGHTS=""
+OLDIFS=$IFS
+IFS=,
+for ifc in $MERGE_IFACES; do
+    case $ifc in
+        hss*) w=${MERGE_W_TUNNEL:-3} ;;
+        wl*)  w=${MERGE_W_WIFI:-2} ;;
+        enp*) w=${MERGE_W_ETH:-2} ;;
+        *)    w=${MERGE_W_OTHER:-2} ;;
+    esac
+    case $ifc in
+        *u2c4i2|*u1c*|*rndis*|*usb*) w=${MERGE_W_FAST:-4} ;;
+    esac
+    WEIGHTS="$WEIGHTS -weight $ifc=$w"
+done
+IFS=$OLDIFS
+
+# shellcheck disable=SC2086
+exec /usr/libexec/nm-hotspotshield/net-merge run -include "$MERGE_IFACES" $WEIGHTS

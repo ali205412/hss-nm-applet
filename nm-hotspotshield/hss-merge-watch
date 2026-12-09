@@ -17,7 +17,9 @@ from pathlib import Path
 
 IFACE_PREFIX = "enp"
 HSS_IFACE = "hss0"
+# Tunnels, in slot order. Profiles are named <HSS_PROFILE>[-suffix].
 HSS_PROFILE = "HotspotShield"
+TUNNEL_PREFIX = "hss"
 STATE = Path("/run/nm-hotspotshield/merge.state")
 LOG = Path("/run/nm-hotspotshield/merge.log")
 
@@ -56,8 +58,23 @@ def running():
     return subprocess.run(["systemctl", "is-active", "--quiet", "hss-merge.service"]).returncode == 0
 
 
+def tunnels():
+    """Active HSS tunnel interfaces, lowest slot first."""
+    out = subprocess.run(["ip", "-4", "-o", "addr", "show"], capture_output=True,
+                         text=True, timeout=10).stdout
+    found = []
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) < 4:
+            continue
+        name = parts[1].rstrip(":")
+        if name.startswith(TUNNEL_PREFIX) and name[len(TUNNEL_PREFIX):].isdigit():
+            found.append(name)
+    return sorted(found, key=lambda n: int(n[len(TUNNEL_PREFIX):]))
+
+
 def start(links):
-    ifaces = [HSS_IFACE, *links]
+    ifaces = tunnels() or [HSS_IFACE]
     log(f"starting merge over {ifaces}")
     Path("/run/nm-hotspotshield/merge.env").write_text(f"MERGE_IFACES={','.join(ifaces)}\n")
     subprocess.run(["systemctl", "--system", "start", "--no-block", "hss-merge.service"],
@@ -72,20 +89,26 @@ def stop():
 def main():
     reason = sys.argv[1] if len(sys.argv) > 1 else "timer"
     links = uplinks()
-    hss_up = HSS_PROFILE in nmcli("-t", "-f", "NAME", "connection", "show", "--active").stdout
-    if len(links) >= 2 and hss_up:
+    # make sure every uplink has its own tunnel before counting them
+    subprocess.run(["/usr/libexec/nm-hotspotshield/nm-hotspotshield-tunnels"],
+                   timeout=300, capture_output=True)
+    tuns = tunnels()
+    # Merge over the tunnels, so every flow exits through Hotspot Shield and
+    # the uplinks only carry the tunnels themselves.
+    want = ",".join(tuns)
+    if len(tuns) >= 2:
         if not running():
             start(links)
-            STATE.write_text("running\n")
-        elif STATE.read_text().strip() != "running":
+            STATE.write_text("running:" + want + "\n")
+        elif STATE.read_text().strip() != "running:" + want:
             # uplink set changed while merging: restart so the list stays right
             stop()
             start(links)
-            STATE.write_text("running\n")
+            STATE.write_text("running:" + want + "\n")
     elif running():
         stop()
         STATE.write_text("stopped\n")
-    log(f"[{reason}] uplinks={links} -> {STATE.read_text().strip() if STATE.exists() else '?'}")
+    log(f"[{reason}] tunnels={tuns} -> {STATE.read_text().strip() if STATE.exists() else '?'}")
 
 
 if __name__ == "__main__":
