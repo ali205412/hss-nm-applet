@@ -1,0 +1,7 @@
+[Unit]
+Description=Keep net-merge running while several uplinks exist
+After=NetworkManager.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/nm-hotspotshield/hss-merge-watch timer

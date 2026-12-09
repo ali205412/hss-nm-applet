@@ -125,6 +125,19 @@ install -m 0755 /usr/bin/stunnel "$LIBEXEC/stunnel"
 install -m 0644 "$SRC/nm-hotspotshield-service.name" /usr/lib/NetworkManager/VPN/nm-hotspotshield-service.name
 install -m 0644 "$SRC/nm-hotspotshield-service.conf" /usr/share/dbus-1/system.d/nm-hotspotshield-service.conf
 install -m 0755 "$SRC/hss-nm.py" /usr/bin/hss-nm
+
+# Automatic multi-uplink merging (net-merge), driven by link events.
+if command -v net-merge >/dev/null; then
+    install -m 0755 "$SRC/hss-merge-watch" "$LIBEXEC/hss-merge-watch"
+    install -m 0755 "$SRC/hss-merge-run" "$LIBEXEC/hss-merge-run"
+    install -m 0755 /usr/bin/net-merge "$LIBEXEC/net-merge"
+    install -m 0755 "$SRC/90-nm-hotspotshield-merge" /etc/NetworkManager/dispatcher.d/90-nm-hotspotshield-merge
+    install -m 0644 "$SRC/hss-merge.service" /etc/systemd/system/hss-merge.service
+    install -m 0644 "$SRC/hss-merge-watch.service" /etc/systemd/system/hss-merge-watch.service
+    install -m 0644 "$SRC/hss-merge-watch.timer" /etc/systemd/system/hss-merge-watch.timer
+    systemctl daemon-reload
+    systemctl enable --now hss-merge-watch.timer
+fi
 install -m 0644 "$SRC/nm-hotspotshield.tmpfiles" /usr/lib/tmpfiles.d/nm-hotspotshield.conf
 install -m 0644 "$SRC/nm-hotspotshield.sysctl" /usr/lib/sysctl.d/90-nm-hotspotshield.conf
 sysctl -q -p /usr/lib/sysctl.d/90-nm-hotspotshield.conf || true

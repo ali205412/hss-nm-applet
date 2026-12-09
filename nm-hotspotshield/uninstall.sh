@@ -15,6 +15,10 @@ rm -f /usr/share/dbus-1/system.d/nm-hotspotshield-service.conf
 rm -f /usr/lib/tmpfiles.d/nm-hotspotshield.conf
 rm -f /usr/lib/sysctl.d/90-nm-hotspotshield.conf
 rm -f /usr/bin/hss-nm /usr/bin/hss-waybar
+rm -f /etc/NetworkManager/dispatcher.d/90-nm-hotspotshield-merge
+rm -f /etc/systemd/system/hss-merge.service /etc/systemd/system/hss-merge-watch.service /etc/systemd/system/hss-merge-watch.timer
+systemctl disable --now hss-merge-watch.timer hss-merge.service 2>/dev/null || true
+systemctl daemon-reload
 rm -rf /usr/share/nm-hotspotshield
 rm -rf /run/nm-hotspotshield
 

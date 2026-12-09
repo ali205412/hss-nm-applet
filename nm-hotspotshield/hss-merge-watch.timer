@@ -1,0 +1,9 @@
+[Unit]
+Description=Periodic uplink recount for net-merge
+
+[Timer]
+OnBootSec=45s
+OnUnitActiveSec=90s
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,7 @@
+#!/bin/sh
+# ExecStart for hss-merge.service. The uplink list is prepared by
+# hss-merge-watch, which also creates the log with permissive mode so this
+# unit can write it whichever SELinux domain it ends up in.
+set -eu
+: "${MERGE_IFACES:?MERGE_IFACES not set - start via hss-merge-watch}"
+exec /usr/libexec/nm-hotspotshield/net-merge run -include "$MERGE_IFACES"

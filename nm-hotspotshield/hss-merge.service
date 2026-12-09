@@ -1,0 +1,17 @@
+[Unit]
+Description=net-merge multi-uplink balancing
+After=NetworkManager.service
+
+[Service]
+Type=simple
+# The binary is copied to its own bin_t path: NetworkManager_t may not
+# execute /usr/bin/net-merge under its own label.
+ExecStartPre=-/bin/sh -c "/usr/bin/net-merge cleanup || true"
+ExecStart=/usr/libexec/nm-hotspotshield/hss-merge-run
+ExecStopPost=-/bin/sh -c "/usr/bin/net-merge cleanup || true"
+Restart=on-failure
+RestartSec=10
+# MERGE_IFACES is written by hss-merge-watch just before this unit starts.
+EnvironmentFile=/run/nm-hotspotshield/merge.env
+KillMode=mixed
+TimeoutStopSec=15

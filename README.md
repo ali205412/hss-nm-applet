@@ -74,6 +74,35 @@ Profile options live in `vpn.data`:
   `relay-prefix` NM secret
 - `bridge`: (legacy/optional) `tailscale:<node-ip-or-name>`
 
+## Optional: use every uplink at once (net-merge)
+
+With [net-merge](https://github.com/net-merge/net-merge) installed, the plugin
+keeps a merge running exactly while **two or more physical uplinks** are up,
+and an HSS connection is active. It starts on link events (NetworkManager
+dispatcher) and a 90 s fallback timer, and stops itself as soon as the count
+drops below two.
+
+net-merge skips tunnel interfaces by name; the wrapper passes `-include`
+"hss0,<links>", so the tunnel is treated as one more uplink. Apps then spread
+their connections over Wi-Fi, Ethernet, tethers and the HSS tunnel together.
+
+Two things to know:
+
+- net-merge balances **per connection**, so many-connection work (browsers,
+  torrents, game/Steam downloads, `aria2c -x8`) gets the summed speed. A
+  single flow — Mosh, `scp`, one big file — still uses one link.
+- One tunnel is shared: traffic over `wlp0s20f3` and `enp0s20f0u1` enters the
+  same `hss0`. That is fine for speed and keeps one exit IP everywhere.
+
+```bash
+sudo dnf config-manager addrepo --from-repofile=https://pkg.net-merge.org/rpm/net-merge.repo
+sudo dnf install net-merge
+sudo bash nm-hotspotshield/install.sh   # installs the watcher + dispatcher hook
+```
+
+Then it is automatic: plug anything in, the merge comes on; unplug, it goes
+away. `journalctl -u hss-merge.service` shows the live per-link numbers.
+
 ## Optional obfuscator relay (DPI bypass, fast path)
 
 Where direct WireGuard is filtered, the best option is a

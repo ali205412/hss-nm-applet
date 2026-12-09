@@ -1,0 +1,9 @@
+#!/bin/sh
+# NetworkManager dispatcher hook: react to any link coming up or going down.
+# Only the Daemon-asked actions matter; the rest are ignored.
+case "$2" in
+    up|down|vpn-up|vpn-down|connectivity-change)
+        [ -x /usr/libexec/nm-hotspotshield/hss-merge-watch ] &&
+            /usr/libexec/nm-hotspotshield/hss-merge-watch "dispatcher:$2" >/dev/null 2>&1
+        ;;
+esac
