@@ -27,6 +27,7 @@ default route (which is the bridge, when configured), and main-table
 """
 
 import ipaddress
+import json
 import os
 import re
 import signal
@@ -35,6 +36,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 sys.path.insert(0, "/usr/libexec/nm-hotspotshield")
@@ -57,6 +59,7 @@ TAILSCALE_FWMARK = "0x80000/0xff0000"
 TUN2PROXY = os.environ.get("HSS_TUN2PROXY", "/usr/libexec/nm-hotspotshield/tun2proxy-bin")
 STUNNEL = os.environ.get("HSS_STUNNEL", "/usr/libexec/nm-hotspotshield/stunnel")
 WSTUNNEL = os.environ.get("HSS_WSTUNNEL", "/usr/libexec/nm-hotspotshield/wstunnel")
+WGOBFS = os.environ.get("HSS_WGOBFS", "/usr/libexec/nm-hotspotshield/wg-obfuscator")
 
 
 def log(msg):
@@ -107,6 +110,7 @@ class WireguardEngine(Engine):
         self.keepalive_source = 0
         self.relay_process = None
         self._relay_log = None
+        self.relay = None  # {"kind": "obfs"|"wstunnel", ...}
 
     def connect(self, client, location):
         """Provision + create iface + wait for handshake. Returns config info dict."""
@@ -191,6 +195,44 @@ class WireguardEngine(Engine):
         info["mtu"] = 1280
         info["transport"] = "wstunnel"
         info["relay_host"] = urlparse(relay_url).hostname or ""
+        return info
+
+    def enable_obfuscator(self, info, url, key, _target=None):
+        """Carry the WireGuard datagrams through wg-obfuscator (UDP, STUN
+        masked). Much faster than the WebSocket relay; the far end needs the
+        same key and must be pointed at this session's node first.
+        """
+        from urllib.parse import urlparse
+
+        parsed = urlparse(url if "://" in url else f"wss://{url}")
+        port = parsed.port or int(os.environ.get("HSS_OBFS_PORT", "60010"))
+        # Pass an IPv4 literal: the bundled static binary occasionally divides
+        # by zero inside glibc's getaddrinfo while loading an NSS module.
+        host = parsed.hostname or ""
+        try:
+            socket.inet_aton(host)
+        except OSError:
+            host = socket.getaddrinfo(host, port, type=socket.SOCK_DGRAM)[0][4][0]
+        target = f"{host}:{port}"
+        local_port = self._free_udp_port()
+        self._relay_log = open(os.path.join(RUNTIME_DIR, "wg-obfuscator.log"), "ab")
+        log(f"starting wg-obfuscator to relay {target}")
+        self.relay_process = subprocess.Popen(
+            [WGOBFS, f"--source-lport={local_port}", f"--target={target}",
+             f"--key={key}", "--masking=STUN", "--max-dummy=0", "--verbose=WARN"],
+            stdout=self._relay_log, stderr=self._relay_log)
+        time.sleep(1.0)
+        if self.relay_process.poll() is not None:
+            raise RuntimeError("wg-obfuscator exited early; see wg-obfuscator.log")
+        _run(["wg", "set", self.iface, "peer", self.session["server_public_key"],
+              "endpoint", f"127.0.0.1:{local_port}"], check=True)
+        # STUN headers plus the relay's own underlay add per-packet overhead.
+        _run(["ip", "link", "set", self.iface, "mtu", "1280"], check=True)
+        info["mtu"] = 1280
+        info["transport"] = "stun-obfuscated"
+        # The obfuscator's own socket is unmarked, so it must bypass the
+        # tunnel or its packets loop back in through hss0.
+        info["relay_host"] = host
         return info
 
     def wait_handshake(self, timeout=12):
@@ -380,6 +422,9 @@ class HssPlugin(NM.VpnServicePlugin):
         self.bridge = ""
         self.relay = ""
         self.relay_prefix = ""
+        self.obfuscator = ""
+        self.obfuscator_key = ""
+        self.obfuscator_control = ""
         self._routes_snapshot = []
         os.makedirs(RUNTIME_DIR, mode=0o755, exist_ok=True)
         try:
@@ -424,6 +469,9 @@ class HssPlugin(NM.VpnServicePlugin):
             or s_vpn.get_data_item("relay-prefix")
             or ""
         ).strip()
+        self.obfuscator = (s_vpn.get_data_item("obfuscator") or "").strip()
+        self.obfuscator_key = (s_vpn.get_secret("obfuscator-key") or "").strip()
+        self.obfuscator_control = (s_vpn.get_secret("obfuscator-control") or "").strip()
         if s_con and s_con.get_interface_name():
             self.iface = s_con.get_interface_name()
         if not email or not password:
@@ -432,7 +480,8 @@ class HssPlugin(NM.VpnServicePlugin):
                 "Hotspot Shield email/password not set in the connection",
                 NM.VpnPluginError.INVALID_CONNECTION)
         log(f"connect: location={location} engine={engine_name} "
-            f"relay={'yes' if self.relay else '-'} bridge={self.bridge or '-'} iface={self.iface}")
+            f"relay={'obfs' if self.obfuscator else ('wstunnel' if self.relay else '-')} "
+            f"bridge={self.bridge or '-'} iface={self.iface}")
 
         self.worker = threading.Thread(
             target=self._connect_worker, args=(email, password, location, engine_name),
@@ -477,10 +526,31 @@ class HssPlugin(NM.VpnServicePlugin):
             try:
                 info = eng.connect(client, location)
                 info["transport"] = "direct"
-                direct_timeout = 6 if self.relay else (14 if engine_name == "wireguard" or bridge_active else 8)
+                relayed = self.obfuscator or self.relay
+                direct_timeout = 6 if relayed else (14 if engine_name == "wireguard" or bridge_active else 8)
                 if eng.wait_handshake(timeout=direct_timeout):
                     self.engine = eng
                     log("wireguard handshake ok (direct)")
+                elif self.obfuscator:
+                    target = f"{info['endpoint_ip4']}:{eng.session['connect_port']}"
+                    if self.obfuscator_control:
+                        try:
+                            self._set_obfuscator_target(target)
+                        except Exception as e:
+                            log(f"relay control failed ({e}); continuing with existing target")
+                    log("no direct wireguard handshake; trying wg-obfuscator")
+                    eng.enable_obfuscator(info, self.obfuscator, self.obfuscator_key, target)
+                    if eng.wait_handshake(timeout=16):
+                        self.engine = eng
+                        log("wireguard handshake ok (wg-obfuscator)")
+                    else:
+                        log("no handshake via wg-obfuscator either")
+                        eng.cleanup()
+                        info = None
+                        if not self.relay and engine_name == "wireguard":
+                            raise RuntimeError("WireGuard handshake timed out direct and via relay")
+                        if not self.relay:
+                            raise RuntimeError("WireGuard handshake timed out direct and via obfuscator")
                 elif self.relay:
                     log("no direct wireguard handshake; trying wstunnel relay")
                     eng.enable_relay(info, self.relay, self.relay_prefix)
@@ -513,6 +583,15 @@ class HssPlugin(NM.VpnServicePlugin):
 
         self._install_routes(info)
         return info
+
+    def _set_obfuscator_target(self, target):
+        """Tell the relay which Hotspot node this session belongs to."""
+        url = self.obfuscator_control.rstrip("/") + "/target"
+        body = json.dumps({"target": target}).encode()
+        req = urllib.request.Request(url, data=body, method="POST",
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=60) as r:
+            log(f"relay target set to {target} ({r.status})")
 
     @staticmethod
     def _tailscale_set(args):

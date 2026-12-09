@@ -1,0 +1,15 @@
+[Unit]
+Description=Hotspot Shield relay control endpoint
+After=network-online.target
+# docker.service is a *system* unit; a user unit cannot Requires= it.
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -I %h/.local/bin/hss-relay-control.py
+Environment=RELAY_CONTROL_BIND=172.18.0.1:18445
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

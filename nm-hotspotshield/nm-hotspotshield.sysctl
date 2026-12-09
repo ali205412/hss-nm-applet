@@ -1,0 +1,5 @@
+# The relayed path is plain UDP at ~100-200 ms RTT; default socket buffers
+# cap it at roughly 1 Mbit/s per flow because the kernel drops between
+# wakeups. Raised buffers let both directions fill the pipe.
+net.core.rmem_max = 8388608
+net.core.wmem_max = 8388608

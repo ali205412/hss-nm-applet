@@ -74,6 +74,41 @@ Profile options live in `vpn.data`:
   `relay-prefix` NM secret
 - `bridge`: (legacy/optional) `tailscale:<node-ip-or-name>`
 
+## Optional obfuscator relay (DPI bypass, fast path)
+
+Where direct WireGuard is filtered, the best option is a
+[wg-obfuscator](https://github.com/ClusterM/wg-obfuscator) relay: the
+WireGuard datagrams stay UDP but are STUN-masked and forwarded by a host
+outside the restrictive network to the provisioned Hotspot node. This keeps
+ICMP and all UDP (Mosh included) and is several times faster than any
+TCP-based tunnel. As with wstunnel, the far end has to undo the wrapping,
+because Hotspot's server only speaks plain WireGuard.
+
+```bash
+RELAY_BIND=172.18.0.1 RELAY_SCHEME=ws RELAY_PORT=18444 bash relay/install-relay.sh
+python3 relay/publish-relay-in-npm.py <PROXY_HOST_ID> <NPM_API_TOKEN>
+```
+
+The relay publishes a UDP port, a wstunnel endpoint and a tiny control
+endpoint that repoints the obfuscator at whichever Hotspot node the client
+just provisioned (Hotspot hands out different nodes per session). Both
+paths are covered by a generated URL secret.
+
+Two settings make the difference between ~1 Mbit/s and ~25 Mbit/s:
+`--max-dummy=0` (random padding kills GRO) and raised
+`net.core.{r,w}mem_max` on both ends. Both installers set the latter.
+
+```bash
+hss-nm setup --engine auto \
+  --obfuscator wss://relay.example.com \
+  --obfuscator-key-file ~/.config/hss-nm/obfs-relay-key \
+  --obfuscator-control "https://relay.example.com/<control-token>" \
+  --relay wss://relay.example.com \
+  --relay-prefix-file ~/.config/hss-nm/relay-prefix
+```
+
+Fallback order with `engine=auto`: direct → obfuscator → wstunnel → proxy.
+
 ## Optional wstunnel relay (DPI bypass)
 
 If direct WireGuard is blocked, a self-hosted [wstunnel](https://github.com/erebe/wstunnel)

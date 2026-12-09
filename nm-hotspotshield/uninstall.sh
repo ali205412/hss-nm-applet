@@ -13,6 +13,7 @@ rm -rf /usr/libexec/nm-hotspotshield
 rm -f /usr/lib/NetworkManager/VPN/nm-hotspotshield-service.name
 rm -f /usr/share/dbus-1/system.d/nm-hotspotshield-service.conf
 rm -f /usr/lib/tmpfiles.d/nm-hotspotshield.conf
+rm -f /usr/lib/sysctl.d/90-nm-hotspotshield.conf
 rm -f /usr/bin/hss-nm /usr/bin/hss-waybar
 rm -rf /usr/share/nm-hotspotshield
 rm -rf /run/nm-hotspotshield

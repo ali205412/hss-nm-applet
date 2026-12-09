@@ -94,6 +94,30 @@ install -m 0755 "$SRC/nm-hotspotshield-service.py" "$LIBEXEC/nm-hotspotshield-se
 ln -sf "$LIBEXEC/nm-hotspotshield-service.py" /usr/libexec/nm-hotspotshield-service
 install -m 0755 "$TUN2PROXY_BIN" "$LIBEXEC/tun2proxy-bin"
 install -m 0755 "$WSTUNNEL_BIN" "$LIBEXEC/wstunnel"
+
+# wg-obfuscator powers the fast relayed path (UDP, STUN-masked).
+WGOBFS_VERSION="v1.6"
+WGOBFS_ASSET="wg-obfuscator-v1.6-linux-x64.tar.gz"
+WGOBFS_SHA256="${WGOBFS_SHA256:-af30264278c70c2e53ad3234e8050686b3bef4f6564edc9fb068ea8c885b8354}"
+WGOBFS_BIN="${WGOBFS_BIN:-}"
+if [ -z "$WGOBFS_BIN" ] && [ -x "$REPO/tools/wg-obfuscator/wg-obfuscator/wg-obfuscator" ]; then
+    WGOBFS_BIN="$REPO/tools/wg-obfuscator/wg-obfuscator/wg-obfuscator"
+fi
+if [ -z "$WGOBFS_BIN" ]; then
+    [ "$(uname -m)" = x86_64 ] || { echo "pinned wg-obfuscator download is x86_64 only" >&2; exit 1; }
+    [ -n "$DOWNLOAD_TMP" ] || DOWNLOAD_TMP="$(mktemp -d)"
+    echo "downloading wg-obfuscator $WGOBFS_VERSION..."
+    curl -fL --retry 3 -o "$DOWNLOAD_TMP/obfs.tgz" \
+        "https://github.com/ClusterM/wg-obfuscator/releases/download/$WGOBFS_VERSION/$WGOBFS_ASSET"
+    if [ -n "$WGOBFS_SHA256" ]; then
+        printf '%s  %s\n' "$WGOBFS_SHA256" "$DOWNLOAD_TMP/obfs.tgz" | sha256sum -c - >/dev/null
+    fi
+    mkdir -p "$DOWNLOAD_TMP/obfs"
+    tar -xzf "$DOWNLOAD_TMP/obfs.tgz" -C "$DOWNLOAD_TMP/obfs"
+    WGOBFS_BIN="$DOWNLOAD_TMP/obfs/wg-obfuscator/wg-obfuscator"
+fi
+[ -x "$WGOBFS_BIN" ] || { echo "wg-obfuscator binary not executable: $WGOBFS_BIN" >&2; exit 1; }
+install -m 0755 "$WGOBFS_BIN" "$LIBEXEC/wg-obfuscator"
 # Copy (not symlink) stunnel: /usr/bin/stunnel is stunnel_exec_t, which
 # NetworkManager_t may not execute/transition into. A bin_t copy here runs
 # in the plugin's own context, like tun2proxy-bin.
@@ -102,6 +126,8 @@ install -m 0644 "$SRC/nm-hotspotshield-service.name" /usr/lib/NetworkManager/VPN
 install -m 0644 "$SRC/nm-hotspotshield-service.conf" /usr/share/dbus-1/system.d/nm-hotspotshield-service.conf
 install -m 0755 "$SRC/hss-nm.py" /usr/bin/hss-nm
 install -m 0644 "$SRC/nm-hotspotshield.tmpfiles" /usr/lib/tmpfiles.d/nm-hotspotshield.conf
+install -m 0644 "$SRC/nm-hotspotshield.sysctl" /usr/lib/sysctl.d/90-nm-hotspotshield.conf
+sysctl -q -p /usr/lib/sysctl.d/90-nm-hotspotshield.conf || true
 install -d -m 0755 /usr/share/nm-hotspotshield/selinux
 install -m 0644 "$SRC/selinux/nm_hotspotshield_bridge.te" /usr/share/nm-hotspotshield/selinux/
 install -m 0755 "$SRC/selinux/install-bridge-policy.sh" /usr/share/nm-hotspotshield/selinux/

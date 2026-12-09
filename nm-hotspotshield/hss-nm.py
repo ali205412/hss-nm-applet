@@ -99,6 +99,13 @@ def cmd_setup(args):
         prefix = get_relay_prefix(args)
         if prefix:
             secrets["relay-prefix"] = prefix
+    if args.obfuscator:
+        data["obfuscator"] = args.obfuscator
+        key = Path(args.obfuscator_key_file).read_text().strip()
+        if key:
+            secrets["obfuscator-key"] = key
+        if args.obfuscator_control:
+            secrets["obfuscator-control"] = args.obfuscator_control
     data_str = ", ".join(f"{k}={v}" for k, v in data.items())
     secrets_str = ", ".join(f"{k}={v}" for k, v in secrets.items())
     if connection_exists(args.name):
@@ -118,6 +125,8 @@ def cmd_setup(args):
         print("nmcli failed:", (r.stdout + r.stderr).strip()[:600], file=sys.stderr)
         return 1
     extras = ""
+    if args.obfuscator:
+        extras += f", obfuscator={args.obfuscator}"
     if args.relay:
         extras += f", relay={args.relay}"
     if args.bridge_tailscale:
@@ -247,6 +256,9 @@ def main():
     s.add_argument("--engine", default="auto", choices=["auto", "wireguard", "proxy"])
     s.add_argument("--bridge-tailscale", metavar="NODE", help="Tailscale exit node to bridge WG over")
     s.add_argument("--relay", metavar="WSS_URL", help="wstunnel relay URL for blocked direct WG")
+    s.add_argument("--obfuscator", metavar="URL", help="wg-obfuscator relay base URL")
+    s.add_argument("--obfuscator-key-file", metavar="PATH", help="file with the relay obfuscation key")
+    s.add_argument("--obfuscator-control", metavar="URL", help="relay control URL ending in /<token>")
     s.add_argument("--relay-prefix-file", metavar="PATH", help="file containing the wstunnel path-prefix secret")
     s.add_argument("--autoconnect", action="store_true")
     s.set_defaults(fn=cmd_setup)
