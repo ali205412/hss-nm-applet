@@ -1,0 +1,10 @@
+[VPN Connection]
+name=hotspotshield
+service=org.freedesktop.NetworkManager.hotspotshield
+program=/usr/libexec/nm-hotspotshield-service
+supports-multiple-connections=false
+supports-safe-private-file-access=true
+
+[GNOME]
+supports-external-ui-mode=false
+supports-hints=false

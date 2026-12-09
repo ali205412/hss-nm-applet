@@ -1,0 +1,86 @@
+#!/usr/bin/python3 -I
+"""Waybar custom module for the Hotspot Shield NM connection.
+
+  hss-waybar status   -> one JSON line for Waybar (return-type: json)
+  hss-waybar toggle   -> connect/disconnect (on-click)
+  hss-waybar menu     -> rofi location picker, reconnects (on-click-right)
+"""
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+NAME = "HotspotShield"
+STATUS_FILE = Path("/run/nm-hotspotshield/status.json")
+CACHE = Path.home() / ".cache/hss-nm/locations.json"
+
+
+def active():
+    out = subprocess.run(["nmcli", "-t", "-f", "NAME", "connection", "show", "--active"],
+                         capture_output=True, text=True, timeout=8).stdout
+    return NAME in out.splitlines()
+
+
+def status_info():
+    if STATUS_FILE.exists():
+        try:
+            return json.loads(STATUS_FILE.read_text())
+        except Exception:
+            pass
+    return {}
+
+
+def cmd_status():
+    if not active():
+        print(json.dumps({"text": "󰒄 HSS", "class": "disconnected",
+                          "tooltip": "Hotspot Shield: disconnected\nClick: connect · Right-click: choose location"}))
+        return
+    info = status_info()
+    loc = ", ".join(x for x in [info.get("city"), info.get("country")] if x)
+    text = f"󰕥 {loc}" if loc else "󰕥 HSS"
+    tip = f"Hotspot Shield: connected ({info.get('engine', '?')})\n{loc} · {info.get('server', '')}\nClick: disconnect · Right-click: choose location"
+    print(json.dumps({"text": text, "class": "connected", "tooltip": tip}))
+
+
+def notify(msg):
+    subprocess.run(["notify-send", "-a", "Hotspot Shield", msg],
+                   capture_output=True, timeout=5)
+
+
+def cmd_toggle():
+    if active():
+        subprocess.run(["nmcli", "connection", "down", NAME], capture_output=True, timeout=30)
+        notify("Disconnected")
+    else:
+        notify("Connecting…")
+        r = subprocess.run(["nmcli", "connection", "up", NAME], capture_output=True, text=True, timeout=150)
+        notify("Connected" if r.returncode == 0 else "Connection failed")
+
+
+def cmd_menu():
+    entries = [("optimal", "Optimal (fastest)")]
+    if CACHE.exists():
+        try:
+            for loc in json.loads(CACHE.read_text()):
+                entries.append((loc["name"], loc.get("description") or loc["name"]))
+        except Exception:
+            pass
+    display = [f"{desc}\t{name}" for name, desc in entries]
+    r = subprocess.run(
+        ["rofi", "-dmenu", "-i", "-p", "Hotspot Shield location", "-format", "s"],
+        input="\n".join(display), capture_output=True, text=True, timeout=300)
+    choice = r.stdout.strip()
+    if not choice:
+        return
+    location = choice.rsplit("\t", 1)[-1]
+    subprocess.run(["hss-nm", "set-location", location], capture_output=True, timeout=20)
+    if active():
+        subprocess.run(["nmcli", "connection", "down", NAME], capture_output=True, timeout=30)
+    notify(f"Connecting: {choice.split(chr(9))[0]}…")
+    r = subprocess.run(["nmcli", "connection", "up", NAME], capture_output=True, text=True, timeout=150)
+    notify("Connected" if r.returncode == 0 else "Connection failed")
+
+
+if __name__ == "__main__":
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
+    {"status": cmd_status, "toggle": cmd_toggle, "menu": cmd_menu}.get(cmd, cmd_status)()

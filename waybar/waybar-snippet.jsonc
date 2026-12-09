@@ -1,0 +1,12 @@
+// Add "custom/hss" to modules-right, and this module definition:
+"custom/hss": {
+    "format": "{}",
+    "exec": "/usr/bin/hss-waybar status",
+    "return-type": "json",
+    "interval": 5,
+    "signal": 11,
+    "exec-on-event": true,
+    "on-click": "/usr/bin/hss-waybar toggle; pkill -RTMIN+11 waybar",
+    "on-click-right": "/usr/bin/hss-waybar menu; pkill -RTMIN+11 waybar",
+    "tooltip": true
+}

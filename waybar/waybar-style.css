@@ -1,0 +1,14 @@
+/* Hotspot Shield (nm-hotspotshield) */
+#custom-hss {
+    padding: 0 10px;
+    color: #aaaaaa;
+}
+
+#custom-hss.connected {
+    color: #2ecc71;
+    background-color: rgba(46, 204, 113, 0.2);
+}
+
+#custom-hss.disconnected {
+    color: #888888;
+}

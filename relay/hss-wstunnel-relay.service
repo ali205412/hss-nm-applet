@@ -1,0 +1,17 @@
+[Unit]
+Description=Hotspot Shield WireGuard wstunnel relay
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+EnvironmentFile=%h/.config/hss-nm-relay.env
+ExecStart=%h/.local/bin/wstunnel server -r ${WST_PREFIX} ${RELAY_SCHEME}://${RELAY_BIND}:${RELAY_PORT}
+Restart=on-failure
+RestartSec=5s
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+
+[Install]
+WantedBy=default.target
